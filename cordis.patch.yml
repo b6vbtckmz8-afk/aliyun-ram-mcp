@@ -1,0 +1,17 @@
+# aliyun-ram-connector bundle patch
+# Mounts the local stdio MCP server (server.mjs) as a DSH connector row.
+# The RAM AccessKey is read from ALIYUN_ACCESS_KEY_ID / ALIYUN_ACCESS_KEY_SECRET
+# (fill them in 设置 → 插件 → 连接器 → aliyun-ram, or reference DSH credentials).
+- insert:
+    - id: mcp-server-aliyun-ram
+      name: '@deepseek-ai/dsh-mcp-manager/server'
+      config:
+        serverName: aliyun-ram
+        transport: stdio
+        command: node
+        args:
+          - './server.mjs'
+        env:
+          ALIYUN_REGION_ID: cn-beijing
+        startupTimeoutMs: 60000
+        toolCallTimeoutMs: 60000

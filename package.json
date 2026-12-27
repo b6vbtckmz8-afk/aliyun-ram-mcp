@@ -1,0 +1,45 @@
+{
+  "name": "aliyun-ram-connector",
+  "version": "1.0.0",
+  "description": "阿里云 RAM 连接器：用 RAM AccessKey 登录阿里云，按该 RAM 身份被授予的权限操作服务器、域名等资源（DSH 连接器行 @deepseek-ai/dsh-mcp-manager/server 的本地 stdio MCP 服务）",
+  "type": "module",
+  "private": true,
+  "main": "./server.mjs",
+  "bin": {
+    "aliyun-ram-connector": "./server.mjs"
+  },
+  "files": [
+    "server.mjs",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "test"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "smoke": "node test/smoke.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/b6vbtckmz8-afk/aliyun-ram-mcp.git"
+  },
+  "homepage": "https://gitee.com/yinzhiyi/aliyun-ram-mcp",
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "dsh-plugin",
+    "mcp",
+    "aliyun",
+    "ram",
+    "connector"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}
