@@ -1,14 +1,21 @@
 {
   "name": "aliyun-ram-connector",
-  "version": "1.0.0",
-  "description": "阿里云 RAM 连接器：用 RAM AccessKey 登录阿里云，按该 RAM 身份被授予的权限操作服务器、域名等资源（DSH 连接器行 @deepseek-ai/dsh-mcp-manager/server 的本地 stdio MCP 服务）",
+  "version": "1.1.0",
+  "description": "阿里云 RAM 连接器：用 RAM AccessKey 登录阿里云，按该 RAM 身份被授予的权限操作服务器、域名等资源；提供设置页选项卡手动修改 AccessKey/地域/只读/调试日志，并支持本地调试",
   "type": "module",
-  "private": true,
-  "main": "./server.mjs",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
   "bin": {
     "aliyun-ram-connector": "./server.mjs"
   },
   "files": [
+    "index.js",
+    "client.js",
+    "lib",
     "server.mjs",
     "cordis.patch.yml",
     "README.md",
@@ -39,6 +46,14 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
     }
   },
   "license": "MIT"

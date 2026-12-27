@@ -5,21 +5,78 @@
 // 「能不能做」完全由该 RAM 身份被授予的 RAM 策略决定 —— 工具本身不做二次鉴权，
 // 阿里云返回的 Forbidden / NoPermission 就是答案，并在返回里给出提示。
 //
-// 环境变量（由 DSH 连接器行通过 ${credential:...} 注入）：
+// 配置来源（优先级）：设置页保存的 %DSH_HOME%\aliyun-ram-connector\config.json
+//   > 环境变量（DSH 连接器行通过 ${credential:...} 注入）
 //   ALIYUN_ACCESS_KEY_ID      RAM AccessKey ID
 //   ALIYUN_ACCESS_KEY_SECRET  RAM AccessKey Secret
 //   ALIYUN_REGION_ID          默认地域（默认 cn-beijing）
-//   ALIYUN_CONNECTOR_READONLY 设为 1 时只暴露只读工具（写工具直接拒绝）
+//   ALIYUN_CONNECTOR_READONLY 设为 1 时只读（写工具直接拒绝）
+//   ALIYUN_CONNECTOR_DEBUG    设为 1 时把调试日志写入 %DSH_HOME%\aliyun-ram-connector\debug.log
+//
+// server.mjs 每次工具调用前按 config.json 的 mtime 自动重读配置，所以在设置页点保存后无需重启。
 
 import { createHmac, randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
+import fs from 'node:fs'
+import {
+  VERSION, configPath, effectiveConfig, appendLog, writeRuntime,
+  readLogTail, runtimePath,
+} from './lib/store.js'
 
 const SERVER_NAME = 'aliyun-ram-connector'
-const SERVER_VERSION = '1.0.0'
-const AK = (process.env.ALIYUN_ACCESS_KEY_ID || '').trim()
-const SK = (process.env.ALIYUN_ACCESS_KEY_SECRET || '').trim()
-const DEFAULT_REGION = (process.env.ALIYUN_REGION_ID || 'cn-beijing').trim()
-const READONLY = process.env.ALIYUN_CONNECTOR_READONLY === '1'
+const SERVER_VERSION = VERSION
+const STARTED_AT = new Date().toISOString()
+
+let AK = ''
+let SK = ''
+let DEFAULT_REGION = 'cn-beijing'
+let READONLY = false
+let DEBUG = false
+let CONFIG_SOURCE = 'none'
+let lastConfigMtime = -1
+let lastConfigCheck = 0
+
+function refreshConfig(force = false) {
+  const now = Date.now()
+  if (!force && now - lastConfigCheck < 1000) return
+  lastConfigCheck = now
+  let mtime = 0
+  try { mtime = fs.statSync(configPath()).mtimeMs } catch { /* no config file */ }
+  if (!force && mtime === lastConfigMtime && AK !== undefined) return
+  lastConfigMtime = mtime
+  const eff = effectiveConfig(process.env)
+  AK = eff.accessKeyId
+  SK = eff.accessKeySecret
+  DEFAULT_REGION = eff.regionId
+  READONLY = eff.readonly
+  DEBUG = eff.debug
+  CONFIG_SOURCE = eff.source
+}
+
+refreshConfig(true)
+
+let runtimeInfo = {
+  pid: process.pid,
+  version: SERVER_VERSION,
+  startedAt: STARTED_AT,
+  tools: 0,
+  configSource: CONFIG_SOURCE,
+  regionId: DEFAULT_REGION,
+  readonly: READONLY,
+  debug: DEBUG,
+  lastToolCall: null,
+  heartbeatAt: STARTED_AT,
+}
+
+function writeHeartbeat(patch = {}) {
+  runtimeInfo = { ...runtimeInfo, configSource: CONFIG_SOURCE, regionId: DEFAULT_REGION, readonly: READONLY, debug: DEBUG, heartbeatAt: new Date().toISOString(), ...patch }
+  writeRuntime(runtimeInfo)
+}
+
+function debugEvent(kind, data) {
+  if (!DEBUG) return
+  appendLog({ kind, ...data })
+}
 
 // ---------------------------------------------------------------------------
 // 阿里云 RPC 风格 OpenAPI 签名（HMAC-SHA1，SignatureVersion 1.0）
@@ -68,15 +125,20 @@ function isPermissionError(code, message) {
 }
 
 async function rpc(opts) {
+  refreshConfig()
   const { endpoint, version, action, params = {} } = opts
   if (!AK || !SK) {
-    throw new CloudError({ code: 'NotConfigured', message: '未配置 ALIYUN_ACCESS_KEY_ID / ALIYUN_ACCESS_KEY_SECRET（连接器行的 ${credential:...} 模板没有解析到值）' })
+    debugEvent('rpc.not_configured', { endpoint, action })
+    throw new CloudError({ code: 'NotConfigured', message: '未配置阿里云 AccessKey：请打开 DS Bot 设置 → 阿里云连接器 填写并保存，或在连接器行的 ${credential:...} 中注入' })
   }
   const url = rpcUrl({ endpoint, version, action, params })
+  const started = Date.now()
+  debugEvent('rpc.request', { endpoint, version, action, regionId: params.RegionId || DEFAULT_REGION, params: Object.keys(params) })
   let res
   try {
     res = await fetch(url, { signal: AbortSignal.timeout(30000) })
   } catch (e) {
+    debugEvent('rpc.network_error', { action, ms: Date.now() - started, error: String(e?.message || e) })
     throw new CloudError({ code: 'NetworkError', message: '网络请求失败：' + (e?.message || e) })
   }
   const text = await res.text()
@@ -84,12 +146,14 @@ async function rpc(opts) {
   try {
     data = JSON.parse(text)
   } catch {
+    debugEvent('rpc.bad_response', { action, status: res.status, ms: Date.now() - started })
     throw new CloudError({ code: 'BadResponse', message: `返回非 JSON（HTTP ${res.status}）：${text.slice(0, 200)}`, httpStatus: res.status })
   }
   const code = data.Code === undefined || data.Code === null ? '' : String(data.Code).trim()
   const okCode = code === '' || code === '200' || code === '0' || /^success$/i.test(code)
   const failed = !res.ok || data.Success === false || !okCode
   if (failed) {
+    debugEvent('rpc.error', { action, status: res.status, code: code || String(res.status), requestId: data.RequestId || '', ms: Date.now() - started, message: String(data.Message || '').slice(0, 200) })
     throw new CloudError({
       code: code || String(res.status),
       message: data.Message || data.RequestId || text.slice(0, 200),
@@ -98,6 +162,7 @@ async function rpc(opts) {
       permission: isPermissionError(code, data.Message),
     })
   }
+  debugEvent('rpc.ok', { action, status: res.status, requestId: data.RequestId || '', ms: Date.now() - started })
   return data
 }
 
@@ -130,7 +195,10 @@ async function rds(action, params = {}, region) {
 
 // OSS 用一套不同的签名（V1 header 签名）
 async function ossListBuckets() {
-  if (!AK || !SK) throw new CloudError({ code: 'NotConfigured', message: '未配置阿里云 AccessKey' })
+  refreshConfig()
+  if (!AK || !SK) throw new CloudError({ code: 'NotConfigured', message: '未配置阿里云 AccessKey：请打开 DS Bot 设置 → 阿里云连接器 填写并保存' })
+  const started = Date.now()
+  debugEvent('oss.request', { action: 'ListBuckets' })
   const date = new Date().toUTCString()
   const stringToSign = `GET\n\n\n${date}\n/`
   const signature = createHmac('sha1', SK).update(stringToSign).digest('base64')
@@ -139,7 +207,11 @@ async function ossListBuckets() {
     signal: AbortSignal.timeout(30000),
   })
   const xml = await res.text()
-  if (!res.ok) throw new CloudError({ code: 'OSS' + res.status, message: xml.slice(0, 300), httpStatus: res.status })
+  if (!res.ok) {
+    debugEvent('oss.error', { status: res.status, ms: Date.now() - started })
+    throw new CloudError({ code: 'OSS' + res.status, message: xml.slice(0, 300), httpStatus: res.status })
+  }
+  debugEvent('oss.ok', { status: res.status, ms: Date.now() - started })
   const buckets = [...xml.matchAll(/<Bucket>([\s\S]*?)<\/Bucket>/g)].map((m) => {
     const block = m[1]
     const pick = (t) => (block.match(new RegExp(`<${t}>([\\s\\S]*?)</${t}>`)) || [])[1] || ''
@@ -198,8 +270,9 @@ function needConfirm(args, what) {
 }
 
 function assertWritable() {
+  refreshConfig()
   if (READONLY) {
-    throw new CloudError({ code: 'ReadOnly', message: 'ALIYUN_CONNECTOR_READONLY=1：本连接器当前是只读模式，拒绝写操作。' })
+    throw new CloudError({ code: 'ReadOnly', message: '当前连接器为只读模式（设置页「只读模式」或 ALIYUN_CONNECTOR_READONLY=1），拒绝写操作。' })
   }
 }
 
@@ -219,6 +292,39 @@ function tool(name, description, inputSchema, handler, opts = {}) {
     handler,
   })
 }
+
+// --- 调试 / 诊断 -----------------------------------------------------------
+
+tool(
+  'debug_status',
+  '查看连接器自身运行与配置状态（不访问阿里云）：版本、配置来源（设置页 config.json / 环境变量）、AccessKey 掩码、默认地域、只读/调试开关、配置文件与日志路径、最近一次工具调用、最近若干条调试日志。只读。',
+  {
+    type: 'object',
+    properties: { logLines: { type: 'number', description: '附带最近多少条调试日志，默认 20，最大 200' } },
+    additionalProperties: false,
+  },
+  async (a) => {
+    refreshConfig(true)
+    const tail = DEBUG ? readLogTail(Math.min(Math.max(Number(a.logLines) || 20, 0), 200)) : ''
+    return {
+      version: SERVER_VERSION,
+      pid: process.pid,
+      startedAt: STARTED_AT,
+      configSource: CONFIG_SOURCE,
+      configPath: configPath(),
+      runtimePath: runtimePath(),
+      accessKeyIdMasked: AK ? AK.slice(0, 4) + '****' + AK.slice(-4) : '',
+      configured: Boolean(AK && SK),
+      regionId: DEFAULT_REGION,
+      readonly: READONLY,
+      debug: DEBUG,
+      toolsCount: TOOLS.length,
+      lastToolCall: runtimeInfo.lastToolCall,
+      debugLogTail: tail || undefined,
+    }
+  },
+  { readOnly: true },
+)
 
 // --- 身份 & 权限 -----------------------------------------------------------
 
@@ -788,12 +894,20 @@ function err(id, code, message) {
 }
 
 async function runTool(name, args) {
+  refreshConfig()
   const t = TOOL_BY_NAME.get(name)
   if (!t) throw new Error(`未知工具：${name}`)
+  const started = Date.now()
   try {
     const out = await t.handler(args || {})
+    const ms = Date.now() - started
+    debugEvent('tool.call', { tool: name, ok: true, ms, args: Object.keys(args || {}) })
+    writeHeartbeat({ lastToolCall: { name, ok: true, ms, at: new Date().toISOString() } })
     return { content: [{ type: 'text', text: asText(out) }], isError: false }
   } catch (e) {
+    const ms = Date.now() - started
+    debugEvent('tool.call', { tool: name, ok: false, ms, error: String(e?.code || e?.message || e).slice(0, 200) })
+    writeHeartbeat({ lastToolCall: { name, ok: false, ms, at: new Date().toISOString(), error: String(e?.code || e?.message || e).slice(0, 160) } })
     const isCloud = e instanceof CloudError
     const bits = [isCloud ? `[${e.code}] ${e.message}` : String(e?.stack || e)]
     if (isCloud && e.permission) {
@@ -822,7 +936,8 @@ async function handle(msg) {
         instructions:
           '阿里云 RAM 连接器：用当前 RAM 身份的 AccessKey 调阿里云 OpenAPI。' +
           '先用 whoami / permissions 看身份与权限；' +
-          '服务器用 swas_list / ecs_list，域名用 dns_list_domains / dns_list_records。' +
+          '服务器用 swas_list / ecs_list，域名用 dns_list_domains / dns_list_records；' +
+          '排查配置与日志用 debug_status（或让用户在 设置 → 阿里云连接器 里手动修改并开调试日志）。' +
           '写操作需要显式传 confirm: true。操作是否允许由该 RAM 用户的 RAM 策略决定。',
       })
     }
@@ -866,4 +981,9 @@ rl.on('close', () => {
   Promise.allSettled(pending).then(() => process.exit(0))
 })
 
-process.stderr.write(`[aliyun-ram-connector] ready (${TOOLS.length} tools, region=${DEFAULT_REGION}, readonly=${READONLY})\n`)
+writeHeartbeat({ tools: TOOLS.length })
+const heartbeatTimer = setInterval(() => writeHeartbeat(), 15000)
+heartbeatTimer.unref?.()
+process.on('exit', () => { try { clearInterval(heartbeatTimer) } catch {} })
+
+process.stderr.write(`[aliyun-ram-connector] v${SERVER_VERSION} ready (${TOOLS.length} tools, region=${DEFAULT_REGION}, readonly=${READONLY}, debug=${DEBUG}, source=${CONFIG_SOURCE}, pid=${process.pid})\n`)
